@@ -8,6 +8,8 @@
 
 // Tiled leads to 16x fewer global memory reads and scales with TILE_SIZE
 
+// Build: nvcc -O2 -o tiled_matmul titled_matmul.cu
+
 
 
 #include <cuda_runtime.h>
@@ -16,15 +18,29 @@
 #include <math.h>
 #include <chrono>
 
-#define M          512
-#define K          512
-#define N          512
-#define TILE_SIZE  16 
+// Matrix sizes are set in main(); only the tile size is a compile-time constant
+// (it sizes the shared-memory arrays).
+#define TILE_SIZE  16
+
+
+// NAIVE GPU KERNEL
+// One thread per output element; every read comes straight from global memory.
+__global__ void matmul_naive(float* A, float* B, float* C, int M, int N, int K) {
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (row < M && col < N) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; k++)
+            sum += A[row * K + k] * B[k * N + col];
+        C[row * N + col] = sum;
+    }
+}
 
 
 // TILED GPU KERNEL
 __global__ void matmul_tiled(float* A, float* B, float* C, int M, int N, int K) {
-    // Shared Memory Intilization 
+    // Shared Memory Intilization
     __shared__ float sharedA[TILE_SIZE][TILE_SIZE];
     __shared__ float sharedB[TILE_SIZE][TILE_SIZE];
 
@@ -48,21 +64,22 @@ __global__ void matmul_tiled(float* A, float* B, float* C, int M, int N, int K) 
             sharedA[ty][tx] = A[row * K + tile * TILE_SIZE + tx];
         else
             sharedA[ty][tx] = 0.0f;
-        
-        if(col < N && tile * TILE_SIZE + tx < K)
+
+        // B's row index here is tile * TILE_SIZE + ty, so that's what has to stay below K
+        if (col < N && tile * TILE_SIZE + ty < K)
             sharedB[ty][tx] = B[(tile * TILE_SIZE + ty) * N + col];
         else
             sharedB[ty][tx] = 0.0f;
-        
-        // SYNC 
+
+        // SYNC
         // All threads stop here until blocks are done writing shared memory
         __syncthreads();
 
-        // COMPUTE - same as in standard matmul 
+        // COMPUTE - same as in standard matmul
         for (int k = 0; k < TILE_SIZE; k++)
             sum += sharedA[ty][k] * sharedB[k][tx];
-    
-        
+
+
         __syncthreads();
     }
     if (row < M && col < N)
@@ -94,9 +111,9 @@ int main() {
     const int N = 1024;
     const int K = 1024;
 
-    size_t size_A = M * K * sizeof(float);
-    size_t size_B = K * N * sizeof(float);
-    size_t size_C = M * N * sizeof(float);
+    size_t size_A = (size_t)M * K * sizeof(float);
+    size_t size_B = (size_t)K * N * sizeof(float);
+    size_t size_C = (size_t)M * N * sizeof(float);
 
     // host memory
     float *h_A       = (float*)malloc(size_A);
@@ -121,17 +138,21 @@ int main() {
     dim3 gridDim((N + TILE_SIZE - 1) / TILE_SIZE,
                  (M + TILE_SIZE - 1) / TILE_SIZE);
 
-    // benchmark: 20 runs each
+    // CPU reference: one run is plenty at this size (it takes seconds, not microseconds)
+    double t = get_time();
+    matmul_cpu(h_A, h_B, h_C_cpu, M, N, K);
+    double t_cpu = get_time() - t;
+
+    // warm-up so the first timed launch doesn't include CUDA start-up cost
+    matmul_naive<<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K);
+    matmul_tiled<<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K);
+    cudaDeviceSynchronize();
+
+    // benchmark: 20 runs each on the GPU
     const int RUNS = 20;
-    double t_cpu = 0, t_naive = 0, t_tiled = 0;
+    double t_naive = 0, t_tiled = 0;
 
     for (int r = 0; r < RUNS; r++) {
-        double t;
-
-        t = get_time();
-        matmul_cpu(h_A, h_B, h_C_cpu, M, N, K);
-        t_cpu += get_time() - t;
-
         t = get_time();
         matmul_naive<<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K);
         cudaDeviceSynchronize();
@@ -142,6 +163,8 @@ int main() {
         cudaDeviceSynchronize();
         t_tiled += get_time() - t;
     }
+    t_naive /= RUNS;
+    t_tiled /= RUNS;
 
     // copy results back for correctness check
     matmul_naive<<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K);
@@ -152,6 +175,13 @@ int main() {
     cudaDeviceSynchronize();
     cudaMemcpy(h_C_tiled, d_C, size_C, cudaMemcpyDeviceToHost);
 
+    // error check
+    cudaError_t error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        printf("CUDA error: %s\n", cudaGetErrorString(error));
+        return -1;
+    }
+
     // max absolute error vs CPU
     float err_naive = 0, err_tiled = 0;
     for (int i = 0; i < M * N; i++) {
@@ -160,24 +190,13 @@ int main() {
     }
 
     printf("Matrix: %dx%d @ %dx%d  |  tile: %d\n\n", M, K, K, N, TILE_SIZE);
-    printf("CPU:        %7.1f ms\n",                    (t_cpu   / RUNS) * 1e3);
-    printf("Naive GPU:  %7.1f ms   max err: %.2e\n",   (t_naive / RUNS) * 1e3, err_naive);
-    printf("Tiled GPU:  %7.1f ms   max err: %.2e\n",   (t_tiled / RUNS) * 1e3, err_tiled);
+    printf("CPU:        %7.1f ms\n",                    t_cpu   * 1e3);
+    printf("Naive GPU:  %7.3f ms   max err: %.2e\n",   t_naive * 1e3, err_naive);
+    printf("Tiled GPU:  %7.3f ms   max err: %.2e\n",   t_tiled * 1e3, err_tiled);
     printf("\nSpeedup naive -> tiled: %.2fx\n", t_naive / t_tiled);
     printf("Speedup CPU   -> tiled: %.2fx\n",   t_cpu   / t_tiled);
-
-    // error check
-    cudaError_t error = cudaGetLastError();
-    if (error != cudaSuccess) {
-        printf("CUDA error: %s\n", cudaGetErrorString(error));
-        return -1;
-    }
 
     free(h_A); free(h_B); free(h_C_cpu); free(h_C_naive); free(h_C_tiled);
     cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
     return 0;
 }
-
-        
-''
-
